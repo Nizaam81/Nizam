@@ -1,5 +1,7 @@
 import mongoose from 'mongoose'
 
+export const DEFAULT_MEMBER_COST = 300
+
 const tripSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true, maxlength: 120 },
@@ -8,6 +10,7 @@ const tripSchema = new mongoose.Schema(
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
     description: { type: String, trim: true, maxlength: 2000, default: '' },
+    memberCost: { type: Number, required: true, min: 0.01, default: DEFAULT_MEMBER_COST },
     sharedTokenHash: { type: String, default: null, select: false },
     sharedTokenHashes: { type: [String], default: [], select: false },
   },

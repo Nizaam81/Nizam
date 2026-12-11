@@ -1,4 +1,5 @@
 import PDFDocument from 'pdfkit'
+import { DEFAULT_MEMBER_COST } from '../models/Trip.js'
 
 const COLORS = {
   ink: '#24352E',
@@ -12,7 +13,6 @@ const COLORS = {
   line: '#E5EAE5',
   white: '#FFFFFF',
 }
-const MEMBER_TRIP_COST = 300
 const PAGE_MARGIN = 48
 const PAGE_BOTTOM_GAP = 58
 
@@ -33,6 +33,7 @@ export function createTripReport(res, data) {
   const contentWidth = pageWidth - PAGE_MARGIN * 2
   const pageBottom = () => doc.page.height - PAGE_BOTTOM_GAP
   const memberPayments = new Map(memberContributions.map((item) => [item.memberId, item.amount]))
+  const memberCost = Number(trip.memberCost ?? DEFAULT_MEMBER_COST)
 
   doc.info.Title = `${trip.name} - Trip Expense Report`
   doc.info.Author = "Nizam's Tracker"
@@ -163,6 +164,7 @@ export function createTripReport(res, data) {
   ensureSpace(125)
   addSectionHeading('Financial summary')
   const cards = [
+    { label: 'FIXED COST TOTAL', value: formatMoney(memberCost * members.length), fill: COLORS.blue },
     { label: 'TOTAL COLLECTED', value: formatMoney(totalCollected), fill: COLORS.mint },
     { label: 'TOTAL EXPENSES', value: formatMoney(totalExpenses), fill: COLORS.peach },
     { label: 'REMAINING BALANCE', value: formatMoney(remainingBalance), fill: COLORS.cream },
@@ -188,8 +190,8 @@ export function createTripReport(res, data) {
     return {
       name: member.name,
       paid: formatMoney(paid),
-      target: formatMoney(MEMBER_TRIP_COST),
-      due: formatMoney(Math.max(MEMBER_TRIP_COST - paid, 0)),
+      target: formatMoney(memberCost),
+      due: formatMoney(Math.max(memberCost - paid, 0)),
     }
   })
   addTable('Member balances', [

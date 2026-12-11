@@ -5,8 +5,28 @@ import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
 const CATEGORIES = ['Petrol', 'Food', 'Room / Accommodation', 'Snacks', 'Toll', 'Parking', 'Shopping', 'Activities', 'Other']
-const MEMBER_TRIP_COST = 300
+const DEFAULT_MEMBER_COST = 300
 const EMPTY_RECORD = Object.freeze({})
+let activeAccessToken = null
+
+function setActiveAccessToken(token) {
+  activeAccessToken = token
+}
+
+async function renewAccessToken() {
+  const response = await fetch(`${API_URL}/auth/refresh`, {
+    method: 'POST',
+    credentials: 'include',
+  })
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const issue = new Error(result.message || 'Your session has expired. Please sign in again.')
+    issue.status = response.status
+    throw issue
+  }
+  return result
+}
+
 const today = () => {
   const date = new Date()
   date.setMinutes(date.getMinutes() - date.getTimezoneOffset())
@@ -15,23 +35,41 @@ const today = () => {
 const money = (amount = 0) => new Intl.NumberFormat('en-IN', {
   style: 'currency',
   currency: 'INR',
-  maximumFractionDigits: 0,
+  maximumFractionDigits: 2,
 }).format(amount)
 const dateLabel = (date) => date ? new Date(date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
 const idOf = (value) => typeof value === 'string' ? value : value?._id
 
 async function request(path, { token, ...options } = {}) {
-  const response = await fetch(`${API_URL}${path}`, {
+  const send = (authToken) => fetch(`${API_URL}${path}`, {
     ...options,
+    credentials: 'include',
     headers: {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       ...options.headers,
     },
   })
+  const requestToken = path === '/trips' || path.startsWith('/trips/')
+    ? activeAccessToken || token
+    : token
+  let response = await send(requestToken)
+  if (response.status === 401 && (path === '/trips' || path.startsWith('/trips/'))) {
+    try {
+      const session = await renewAccessToken()
+      setActiveAccessToken(session.accessToken)
+      response = await send(session.accessToken)
+    } catch (issue) {
+      setActiveAccessToken(null)
+      window.dispatchEvent(new Event('auth:expired'))
+      throw issue
+    }
+  }
   if (!response.ok) {
     const result = await response.json().catch(() => ({}))
-    throw new Error(result.message || 'Something went wrong. Please try again.')
+    const issue = new Error(result.message || 'Something went wrong. Please try again.')
+    issue.status = response.status
+    throw issue
   }
   return response.status === 204 ? null : response.json()
 }
@@ -67,10 +105,8 @@ function ValidationMessage({ message }) {
 function App() {
   const publicToken = window.location.pathname.match(/^\/trip\/([^/]+)/)?.[1]
   const loginForm = useForm({ mode: 'onTouched' })
-  const [token, setToken] = useState(localStorage.getItem('trip-admin-token'))
-  const [admin, setAdmin] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('trip-admin') || 'null') } catch { return null }
-  })
+  const [token, setToken] = useState(null)
+  const [admin, setAdmin] = useState(null)
   const [trips, setTrips] = useState([])
   const [trip, setTrip] = useState(null)
   const [view, setView] = useState('overview')
@@ -82,6 +118,7 @@ function App() {
 
   const isPublic = Boolean(publicToken)
   const isAdmin = Boolean(token && admin && !isPublic)
+  const isLoginRoute = window.location.pathname === '/login'
   const totalContributions = trip?.memberContributions || []
   const expenses = trip?.expenses || []
   const contributions = trip?.contributions || []
@@ -108,6 +145,11 @@ function App() {
   }
 
   useEffect(() => {
+    localStorage.removeItem('trip-admin-token')
+    localStorage.removeItem('trip-admin')
+  }, [])
+
+  useEffect(() => {
     let active = true
     async function initialize() {
       setLoading(true)
@@ -116,12 +158,20 @@ function App() {
           await loadPublicTrip()
         } else if (token) {
           await loadTrips(token)
+        } else {
+          const session = await request('/auth/refresh', { method: 'POST' })
+          if (active) {
+            setActiveAccessToken(session.accessToken)
+            setAdmin(session.admin)
+            setToken(session.accessToken)
+          }
         }
       } catch (issue) {
         if (active) {
-          setError(issue.message)
-          if (!isPublic) toast.error(issue.message)
-          if (issue.message.toLowerCase().includes('token')) logout()
+          if (issue.status !== 401) {
+            setError(issue.message)
+            if (!isPublic) toast.error(issue.message)
+          }
         }
       } finally {
         if (active) setLoading(false)
@@ -133,13 +183,43 @@ function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, publicToken])
 
-  function logout() {
-    localStorage.removeItem('trip-admin-token')
-    localStorage.removeItem('trip-admin')
+  useEffect(() => {
+    if (loading || isPublic) return
+    if (isAdmin && isLoginRoute) {
+      window.history.replaceState(null, '', '/')
+    } else if (!isAdmin && !isLoginRoute) {
+      window.history.replaceState(null, '', '/login')
+    }
+  }, [loading, isAdmin, isLoginRoute, isPublic])
+
+  function clearAdminSession() {
+    setActiveAccessToken(null)
     setToken(null)
     setAdmin(null)
     setTrips([])
     setTrip(null)
+  }
+
+  useEffect(() => {
+    const expireSession = () => {
+      setActiveAccessToken(null)
+      setToken(null)
+      setAdmin(null)
+      setTrips([])
+      setTrip(null)
+    }
+    window.addEventListener('auth:expired', expireSession)
+    return () => window.removeEventListener('auth:expired', expireSession)
+  }, [])
+
+  async function logout() {
+    try {
+      await request('/auth/logout', { method: 'POST' })
+    } catch (issue) {
+      toast.error(issue.message)
+    } finally {
+      clearAdminSession()
+    }
   }
 
   async function refresh() {
@@ -155,10 +235,9 @@ function App() {
         method: 'POST',
         body: JSON.stringify(values),
       })
-      localStorage.setItem('trip-admin-token', result.token)
-      localStorage.setItem('trip-admin', JSON.stringify(result.admin))
+      setActiveAccessToken(result.accessToken)
       setAdmin(result.admin)
-      setToken(result.token)
+      setToken(result.accessToken)
       toast.success('Signed in successfully.')
     } catch (issue) {
       toast.error(issue.message)
@@ -170,7 +249,7 @@ function App() {
     try {
       if (modal.type === 'trip') {
         const membersIn = String(data.members || '').split('\n').map((name) => name.trim()).filter(Boolean).map((name) => ({ name }))
-        const body = { name: data.name, destination: data.destination, startingLocation: data.startingLocation, startDate: data.startDate, endDate: data.endDate, description: data.description, ...(modal.record ? {} : { members: membersIn }) }
+        const body = { name: data.name, destination: data.destination, startingLocation: data.startingLocation, startDate: data.startDate, endDate: data.endDate, description: data.description, memberCost: Number(data.memberCost), ...(modal.record ? {} : { members: membersIn }) }
         const updated = await request(modal.record ? `/trips/${trip._id}` : '/trips', {
           token, method: modal.record ? 'PATCH' : 'POST', body: JSON.stringify(body),
         })
@@ -193,7 +272,16 @@ function App() {
   }
 
   async function removeRecord(type, record) {
-    if (!window.confirm(`Delete ${type === 'trip' ? 'this trip and all its records' : `this ${type}`}? This cannot be undone.`)) return
+    toast.custom((item) => <div className="delete-confirm-toast" role="alertdialog" aria-label="Confirm deletion">
+      <p>Delete {type === 'trip' ? 'this trip and all its records' : `this ${type}`}? This cannot be undone.</p>
+      <div className="delete-confirm-actions">
+        <button type="button" onClick={() => toast.dismiss(item.id)}>Cancel</button>
+        <button type="button" className="confirm-delete-button" onClick={() => { toast.dismiss(item.id); void confirmRemoveRecord(type, record) }}>Delete</button>
+      </div>
+    </div>, { duration: Infinity })
+  }
+
+  async function confirmRemoveRecord(type, record) {
     try {
       if (type === 'trip') {
         await request(`/trips/${record._id}`, { token, method: 'DELETE' })
@@ -226,25 +314,37 @@ function App() {
 
   async function downloadReport() {
     try {
-      const response = await fetch(`${API_URL}${isPublic ? `/public/trips/${publicToken}/report.pdf` : `/trips/${trip._id}/report.pdf`}`, {
-        headers: isAdmin ? { Authorization: `Bearer ${token}` } : {},
+      const path = isPublic ? `/public/trips/${publicToken}/report.pdf` : `/trips/${trip._id}/report.pdf`
+      const send = (authToken) => fetch(`${API_URL}${path}`, {
+        credentials: 'include',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
       })
+      let response = await send(isAdmin ? activeAccessToken || token : null)
+      if (isAdmin && response.status === 401) {
+        try {
+          const session = await renewAccessToken()
+          setActiveAccessToken(session.accessToken)
+          response = await send(session.accessToken)
+        } catch (issue) {
+          setActiveAccessToken(null)
+          window.dispatchEvent(new Event('auth:expired'))
+          throw issue
+        }
+      }
       if (!response.ok) {
         const result = await response.json().catch(() => ({}))
         throw new Error(result.message || 'Unable to create report')
       }
       const file = new File([await response.blob()], `${trip.name}-report.pdf`, { type: 'application/pdf' })
-      if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: `${trip.name} trip report` })
-      } else {
-        const url = URL.createObjectURL(file)
-        const anchor = document.createElement('a')
-        anchor.href = url
-        anchor.download = file.name
-        anchor.click()
-        URL.revokeObjectURL(url)
-        toast.success('Report downloaded.')
-      }
+      const url = URL.createObjectURL(file)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = file.name
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      toast.success('Report downloaded. Check your downloads.')
     } catch (issue) { toast.error(issue.message) }
   }
 
@@ -339,12 +439,12 @@ function App() {
           onNavigate={setView}
         />}
         {view === 'expenses' && <ExpensesPage trip={trip} expenses={expenses} isAdmin={isAdmin} onAction={(type, record) => setModal({ type, record })} onDelete={(record) => removeRecord('expense', record)} />}
-        {view === 'members' && <MembersPage members={members} totalContributions={totalContributions} contributions={contributions} isAdmin={isAdmin} onAction={(type, record) => setModal({ type, record })} onDelete={(record) => removeRecord('member', record)} onContribution={(record) => setModal({ type: 'contribution', record })} onDeleteContribution={(record) => removeRecord('contribution', record)} />}
+        {view === 'members' && <MembersPage trip={trip} members={members} totalContributions={totalContributions} contributions={contributions} isAdmin={isAdmin} onAction={(type, record) => setModal({ type, record })} onDelete={(record) => removeRecord('member', record)} onContribution={(record) => setModal({ type: 'contribution', record })} onDeleteContribution={(record) => removeRecord('contribution', record)} />}
         {view === 'calculator' && <Calculator calc={calc} setCalc={setCalc} trip={trip} />}
       </div>
       <nav className="mobile-nav">{nav.map((item) => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => setView(item.id)}><Icon name={item.icon} /><span>{item.id === 'calculator' ? 'Fuel' : item.label}</span></button>)}</nav>
     </main>
-    <Modal modal={modal} members={members} trips={trips} onSelectTrip={selectTrip} onClose={() => setModal(null)} onSubmit={submitModal} onNewTrip={() => setModal({ type: 'trip' })} />
+    <Modal modal={modal} trip={trip} members={members} totalContributions={totalContributions} trips={trips} onSelectTrip={selectTrip} onClose={() => setModal(null)} onSubmit={submitModal} onNewTrip={() => setModal({ type: 'trip' })} />
   </div>
 }
 
@@ -353,38 +453,52 @@ function PageHeading({ eyebrow, title, description, children }) {
 }
 
 function Overview({ trip, expenses, contributions, members, totalContributions, isAdmin, onAction, onEditTrip, onDeleteTrip, onShare, onRevoke, shareUrl, onCopy, onReport, onWhatsApp, onNavigate }) {
-  const recent = [...expenses].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 4)
+  const recent = useMemo(() => [...expenses].sort((a, b) => new Date(b.date) - new Date(a.date)), [expenses])
   const categoryEntries = Object.entries(trip.categoryTotals || {}).sort((a, b) => b[1] - a[1])
   const formatRange = `${dateLabel(trip.startDate)} — ${dateLabel(trip.endDate)}`
+  const memberCost = trip.memberCost ?? DEFAULT_MEMBER_COST
+  const [recentPage, setRecentPage] = useState(1)
+  const [categoryPage, setCategoryPage] = useState(1)
+  const [contributorPage, setContributorPage] = useState(1)
+  const recentPageSize = 4
+  const categoryPageSize = 5
+  const contributorPageSize = 5
+  const recentPageCount = Math.max(1, Math.ceil(recent.length / recentPageSize))
+  const categoryPageCount = Math.max(1, Math.ceil(categoryEntries.length / categoryPageSize))
+  const contributorPageCount = Math.max(1, Math.ceil(members.length / contributorPageSize))
+  const currentRecentPage = Math.min(recentPage, recentPageCount)
+  const currentCategoryPage = Math.min(categoryPage, categoryPageCount)
+  const currentContributorPage = Math.min(contributorPage, contributorPageCount)
   return <>
     <PageHeading eyebrow={formatRange} title={trip.name} description={`${trip.startingLocation ? `${trip.startingLocation} to ` : ''}${trip.destination}${trip.description ? ` · ${trip.description}` : ''}`}>
       {isAdmin && <button className="button button-outline" onClick={onEditTrip}>Edit trip</button>}
       <button className="button button-dark" onClick={onReport}><Icon name="download" /> Trip report</button>
     </PageHeading>
     <section className="summary-grid">
+      <SummaryCard label="Total fixed cost" value={money(memberCost * members.length)} detail={`${money(memberCost)} × ${members.length} members`} icon="₹" tone="blue" />
       <SummaryCard label="Total collected" value={money(trip.totalCollected)} detail="Member contributions" icon="↗" tone="green" />
       <SummaryCard label="Total expenses" value={money(trip.totalExpenses)} detail={`${trip.expenses?.length || 0} recorded expenses`} icon="↘" tone="peach" />
-      <SummaryCard label="Remaining balance" value={money(trip.remainingBalance)} detail="Collected minus expenses" icon="=" tone="cream" />
+      <SummaryCard label="Remaining cash" value={money(trip.remainingBalance)} detail="Collected minus expenses" icon="=" tone="cream" />
       <SummaryCard label="Trip members" value={members.length} detail={`${contributions.length} contributions`} icon="○" tone="blue" />
     </section>
     <div className="dashboard-grid">
       <section className="panel expense-panel">
         <div className="panel-heading"><div><span className="eyebrow">THE LEDGER</span><h2>Recent expenses</h2></div><button className="text-button" onClick={() => onNavigate('expenses')}>View all <Icon name="arrow" /></button></div>
-        {recent.length ? <div className="expense-list compact">{recent.map((expense) => <ExpenseRow key={expense._id} expense={expense} />)}</div> : <Empty title="Nothing spent yet" text={isAdmin ? 'Add your first trip expense to get started.' : 'The trip expense history will appear here.'} action={isAdmin && <button className="button button-light" onClick={() => onAction('expense')}><Icon name="plus" /> Add expense</button>} />}
+        {recent.length ? <><div className="expense-list compact">{recent.slice((currentRecentPage - 1) * recentPageSize, currentRecentPage * recentPageSize).map((expense) => <ExpenseRow key={expense._id} expense={expense} />)}</div><Pagination page={currentRecentPage} pageCount={recentPageCount} totalItems={recent.length} pageSize={recentPageSize} onPageChange={setRecentPage} /></> : <Empty title="Nothing spent yet" text={isAdmin ? 'Add your first trip expense to get started.' : 'The trip expense history will appear here.'} action={isAdmin && <button className="button button-light" onClick={() => onAction('expense')}><Icon name="plus" /> Add expense</button>} />}
         {isAdmin && expenses.length > 0 && <button className="inline-add" onClick={() => onAction('expense')}><Icon name="plus" /> Add an expense</button>}
       </section>
       <section className="panel category-panel">
         <div className="panel-heading"><div><span className="eyebrow">WHERE IT WENT</span><h2>Spending breakdown</h2></div><span className="panel-total">{money(trip.totalExpenses)}</span></div>
-        {categoryEntries.length ? <div className="category-list">{categoryEntries.map(([category, amount], index) => <div className="category-item" key={category}><div className="category-meta"><span><i className={`category-dot dot-${index % 5}`} />{category}</span><strong>{money(amount)}</strong></div><div className="progress-track"><span style={{ width: `${trip.totalExpenses ? amount / trip.totalExpenses * 100 : 0}%` }} className={`progress-fill fill-${index % 5}`} /></div></div>)}</div> : <div className="category-empty">Category totals appear as you add expenses.</div>}
+        {categoryEntries.length ? <><div className="category-list">{categoryEntries.slice((currentCategoryPage - 1) * categoryPageSize, currentCategoryPage * categoryPageSize).map(([category, amount], index) => <div className="category-item" key={category}><div className="category-meta"><span><i className={`category-dot dot-${index % 5}`} />{category}</span><strong>{money(amount)}</strong></div><div className="progress-track"><span style={{ width: `${trip.totalExpenses ? amount / trip.totalExpenses * 100 : 0}%` }} className={`progress-fill fill-${index % 5}`} /></div></div>)}</div><Pagination page={currentCategoryPage} pageCount={categoryPageCount} totalItems={categoryEntries.length} pageSize={categoryPageSize} onPageChange={setCategoryPage} /></> : <div className="category-empty">Category totals appear as you add expenses.</div>}
       </section>
       <section className="panel contribution-panel">
         <div className="panel-heading"><div><span className="eyebrow">THE GROUP</span><h2>Contributions</h2></div>{isAdmin && <button className="icon-button" aria-label="Record contribution" onClick={() => onAction('contribution')}><Icon name="plus" /></button>}</div>
-        {members.length ? <div className="member-list">{members.slice(0, 5).map((member) => {
+        {members.length ? <><div className="member-list">{members.slice((currentContributorPage - 1) * contributorPageSize, currentContributorPage * contributorPageSize).map((member) => {
           const record = totalContributions.find((item) => item.memberId === member._id)
           const paid = record?.amount || 0
-          const remaining = Math.max(MEMBER_TRIP_COST - paid, 0)
-          return <div className="member-line" key={member._id}><span className="member-avatar">{member.name.slice(0, 1).toUpperCase()}</span><span className="member-info"><strong>{member.name}</strong><small>Paid {money(paid)} of {money(MEMBER_TRIP_COST)}</small></span><strong>{remaining ? `${money(remaining)} left` : 'Paid in full'}</strong></div>
-        })}</div> : <Empty title="No members yet" text="Add your travel group to begin tracking contributions." action={isAdmin && <button className="button button-light" onClick={() => onAction('member')}><Icon name="plus" /> Add member</button>} />}
+          const remaining = Math.max(memberCost - paid, 0)
+          return <div className="member-line" key={member._id}><span className="member-avatar">{member.name.slice(0, 1).toUpperCase()}</span><span className="member-info"><strong>{member.name}</strong><small>Paid {money(paid)} of {money(memberCost)}</small></span><strong>{remaining ? `${money(remaining)} left` : 'Paid in full'}</strong></div>
+        })}</div><Pagination page={currentContributorPage} pageCount={contributorPageCount} totalItems={members.length} pageSize={contributorPageSize} onPageChange={setContributorPage} /></> : <Empty title="No members yet" text="Add your travel group to begin tracking contributions." action={isAdmin && <button className="button button-light" onClick={() => onAction('member')}><Icon name="plus" /> Add member</button>} />}
         {members.length > 5 && <button className="text-button member-more" onClick={() => onNavigate('members')}>See all members <Icon name="arrow" /></button>}
       </section>
       <section className="panel share-panel">
@@ -421,21 +535,45 @@ function ExpensesPage({ trip, expenses, isAdmin, onAction, onDelete }) {
       {isAdmin && <button className="button button-dark" onClick={() => onAction('expense')}><Icon name="plus" /> Add expense</button>}
     </PageHeading>
     <div className="list-summary"><span>{expenses.length} {expenses.length === 1 ? 'expense' : 'expenses'}</span><strong>{money(trip.totalExpenses)}</strong></div>
-    {expenses.length ? <section className="panel full-list"><div className="expense-list">{sortedExpenses.slice((currentPage - 1) * pageSize, currentPage * pageSize).map((expense) => <ExpenseRow key={expense._id} expense={expense} actions={isAdmin && <span className="row-actions"><button onClick={() => onAction('expense', expense)}>Edit</button><button onClick={() => onDelete(expense)}>Delete</button></span>} />)}</div>{pageCount > 1 && <Pagination page={currentPage} pageCount={pageCount} totalItems={sortedExpenses.length} pageSize={pageSize} onPageChange={setPage} />}</section> : <div className="panel"><Empty title="Your ledger is clear" text={isAdmin ? 'Start by adding an expense from the trip.' : 'Expenses will appear here when they are recorded.'} /></div>}
+    {expenses.length ? <section className="panel full-list"><div className="expense-list">{sortedExpenses.slice((currentPage - 1) * pageSize, currentPage * pageSize).map((expense) => <ExpenseRow key={expense._id} expense={expense} actions={isAdmin && <span className="row-actions"><button onClick={() => onAction('expense', expense)}>Edit</button><button onClick={() => onDelete(expense)}>Delete</button></span>} />)}</div><Pagination page={currentPage} pageCount={pageCount} totalItems={sortedExpenses.length} pageSize={pageSize} onPageChange={setPage} /></section> : <div className="panel"><Empty title="Your ledger is clear" text={isAdmin ? 'Start by adding an expense from the trip.' : 'Expenses will appear here when they are recorded.'} /></div>}
   </>
 }
 
-function MembersPage({ members, totalContributions, contributions, isAdmin, onAction, onDelete, onContribution, onDeleteContribution }) {
+function MembersPage({ trip, members, totalContributions, contributions, isAdmin, onAction, onDelete, onContribution, onDeleteContribution }) {
   const pageSize = 10
+  const memberCost = trip.memberCost ?? DEFAULT_MEMBER_COST
   const [memberPage, setMemberPage] = useState(1)
   const [contributionPage, setContributionPage] = useState(1)
+  const defaultFilters = { memberId: '', minAmount: '', maxAmount: '', fromDate: '', toDate: '' }
+  const [paymentFilters, setPaymentFilters] = useState(defaultFilters)
+  const filterForm = useForm({ defaultValues: defaultFilters, mode: 'onSubmit' })
+  const { register: registerFilter, handleSubmit: handleFilterSubmit, formState: { errors: filterErrors }, getValues, reset: resetFilters } = filterForm
   const sortedContributions = useMemo(() => [...contributions].sort((a, b) => new Date(b.date) - new Date(a.date)), [contributions])
+  const filteredContributions = useMemo(() => sortedContributions.filter((item) => {
+    const amount = Number(item.amount)
+    const date = String(item.date).slice(0, 10)
+    return (!paymentFilters.memberId || idOf(item.member) === paymentFilters.memberId)
+      && (!paymentFilters.minAmount || amount >= Number(paymentFilters.minAmount))
+      && (!paymentFilters.maxAmount || amount <= Number(paymentFilters.maxAmount))
+      && (!paymentFilters.fromDate || date >= paymentFilters.fromDate)
+      && (!paymentFilters.toDate || date <= paymentFilters.toDate)
+  }), [paymentFilters, sortedContributions])
   const memberPageCount = Math.max(1, Math.ceil(members.length / pageSize))
-  const contributionPageCount = Math.max(1, Math.ceil(contributions.length / pageSize))
+  const contributionPageCount = Math.max(1, Math.ceil(filteredContributions.length / pageSize))
   const currentMemberPage = Math.min(memberPage, memberPageCount)
   const currentContributionPage = Math.min(contributionPage, contributionPageCount)
+  const filteredTotal = filteredContributions.reduce((sum, item) => sum + item.amount, 0)
+  function applyPaymentFilters(values) {
+    setPaymentFilters(values)
+    setContributionPage(1)
+  }
+  function clearPaymentFilters() {
+    resetFilters(defaultFilters)
+    setPaymentFilters(defaultFilters)
+    setContributionPage(1)
+  }
   return <>
-    <PageHeading eyebrow="YOUR TRAVEL GROUP" title="Members" description={`Fixed trip cost: ${money(MEMBER_TRIP_COST)} per member. See each member’s payments and remaining balance.`}>
+    <PageHeading eyebrow="YOUR TRAVEL GROUP" title="Members" description={`Fixed trip cost: ${money(memberCost)} per member. See each member’s payments and remaining balance.`}>
       {isAdmin && <><button className="button button-outline" onClick={() => onAction('member')}><Icon name="plus" /> Add member</button><button className="button button-dark" onClick={() => onAction('contribution')}><Icon name="plus" /> Record payment</button></>}
     </PageHeading>
     <section className="panel full-list">
@@ -443,21 +581,38 @@ function MembersPage({ members, totalContributions, contributions, isAdmin, onAc
       {members.length ? <div className="member-list member-list-large">{members.slice((currentMemberPage - 1) * pageSize, currentMemberPage * pageSize).map((member) => {
         const contribution = totalContributions.find((item) => item.memberId === member._id)
         const paid = contribution?.amount || 0
-        const remaining = Math.max(MEMBER_TRIP_COST - paid, 0)
-        return <div className="member-line" key={member._id}><span className="member-avatar">{member.name.slice(0, 1).toUpperCase()}</span><span className="member-info"><strong>{member.name}</strong><small>{member.phone || member.description || 'Trip member'} · Paid {money(paid)} of {money(MEMBER_TRIP_COST)}</small></span><strong>{remaining ? `${money(remaining)} left` : 'Paid in full'}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onAction('member', member)}>Edit</button><button onClick={() => onDelete(member)}>Remove</button></span>}</div>
+        const remaining = Math.max(memberCost - paid, 0)
+        return <div className="member-line" key={member._id}><span className="member-avatar">{member.name.slice(0, 1).toUpperCase()}</span><span className="member-info"><strong>{member.name}</strong><small>{member.phone || member.description || 'Trip member'} · Paid {money(paid)} of {money(memberCost)}</small></span><strong>{remaining ? `${money(remaining)} left` : 'Paid in full'}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onAction('member', member)}>Edit</button><button onClick={() => onDelete(member)}>Remove</button></span>}</div>
       })}</div> : <Empty title="No members added" text="Add your travel group to begin tracking contributions." />}
-      {members.length > pageSize && <Pagination page={currentMemberPage} pageCount={memberPageCount} totalItems={members.length} pageSize={pageSize} onPageChange={setMemberPage} />}
+      {members.length > 0 && <Pagination page={currentMemberPage} pageCount={memberPageCount} totalItems={members.length} pageSize={pageSize} onPageChange={setMemberPage} />}
     </section>
-    <section className="panel full-list contribution-history"><div className="panel-heading"><div><span className="eyebrow">PAYMENT HISTORY</span><h2>Contributions</h2></div><strong className="panel-total">Total {money(contributions.reduce((sum, item) => sum + item.amount, 0))}</strong></div>
-      {contributions.length ? <div className="expense-list">{sortedContributions.slice((currentContributionPage - 1) * pageSize, currentContributionPage * pageSize).map((item) => <div className="expense-row" key={item._id}><span className="expense-symbol sym-contribution">↗</span><span className="expense-description"><strong>{item.member?.name || 'Trip member'}</strong><small>{item.description || 'Contribution'} · {dateLabel(item.date)}</small></span><strong className="expense-amount">{money(item.amount)}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onContribution({ ...item, member: idOf(item.member) })}>Edit</button><button onClick={() => onDeleteContribution(item)}>Delete</button></span>}</div>)}</div> : <Empty title="No payments recorded" text="Individual contribution history will show here." />}
-      {contributions.length > pageSize && <Pagination page={currentContributionPage} pageCount={contributionPageCount} totalItems={contributions.length} pageSize={pageSize} onPageChange={setContributionPage} />}
+    <section className="panel full-list contribution-history">
+      <div className="panel-heading"><div><span className="eyebrow">PAYMENT HISTORY</span><h2>Contributions</h2></div><strong className="panel-total">Filtered total {money(filteredTotal)}</strong></div>
+      <form className="payment-filters" noValidate onSubmit={handleFilterSubmit(applyPaymentFilters, (invalid) => toast.error(Object.values(invalid)[0]?.message || 'Check the filter values.'))}>
+        <Field label="Member name"><select {...registerFilter('memberId')}><option value="">All members</option>{members.map((member) => <option key={member._id} value={member._id}>{member.name}</option>)}</select></Field>
+        <Field label="Minimum amount (₹)"><input type="number" min="0" step="0.01" aria-invalid={Boolean(filterErrors.minAmount)} {...registerFilter('minAmount', { validate: (value) => {
+          if (!value) return true
+          if (!Number.isFinite(Number(value)) || Number(value) < 0) return 'Enter a valid minimum amount.'
+          return !getValues('maxAmount') || Number(value) <= Number(getValues('maxAmount')) || 'Minimum amount cannot exceed maximum amount.'
+        }, deps: ['maxAmount'] })} /><ValidationMessage message={filterErrors.minAmount?.message} /></Field>
+        <Field label="Maximum amount (₹)"><input type="number" min="0" step="0.01" aria-invalid={Boolean(filterErrors.maxAmount)} {...registerFilter('maxAmount', { validate: (value) => {
+          if (!value) return true
+          if (!Number.isFinite(Number(value)) || Number(value) < 0) return 'Enter a valid maximum amount.'
+          return !getValues('minAmount') || Number(value) >= Number(getValues('minAmount')) || 'Maximum amount cannot be less than minimum amount.'
+        } })} /><ValidationMessage message={filterErrors.maxAmount?.message} /></Field>
+        <Field label="From date"><input type="date" aria-invalid={Boolean(filterErrors.fromDate)} {...registerFilter('fromDate', { validate: (value) => !value || !getValues('toDate') || value <= getValues('toDate') || 'From date must be on or before the end date.', deps: ['toDate'] })} /><ValidationMessage message={filterErrors.fromDate?.message} /></Field>
+        <Field label="To date"><input type="date" aria-invalid={Boolean(filterErrors.toDate)} {...registerFilter('toDate', { validate: (value) => !value || !getValues('fromDate') || value >= getValues('fromDate') || 'To date cannot be before the from date.' })} /><ValidationMessage message={filterErrors.toDate?.message} /></Field>
+        <div className="payment-filter-actions"><button type="submit" className="button button-light">Filter</button><button type="button" className="button button-outline" onClick={clearPaymentFilters}>Clear</button></div>
+      </form>
+      {filteredContributions.length ? <div className="expense-list">{filteredContributions.slice((currentContributionPage - 1) * pageSize, currentContributionPage * pageSize).map((item) => <div className="expense-row" key={item._id}><span className="expense-symbol sym-contribution">↗</span><span className="expense-description"><strong>{item.member?.name || 'Trip member'}</strong><small>{item.description || 'Contribution'} · {dateLabel(item.date)}</small></span><strong className="expense-amount">{money(item.amount)}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onContribution({ ...item, member: idOf(item.member) })}>Edit</button><button onClick={() => onDeleteContribution(item)}>Delete</button></span>}</div>)}</div> : <Empty title={contributions.length ? 'No matching payments' : 'No payments recorded'} text={contributions.length ? 'Try changing or clearing the filters.' : 'Individual contribution history will show here.'} action={contributions.length > 0 && <button className="button button-light" onClick={clearPaymentFilters}>Clear filters</button>} />}
+      {filteredContributions.length > 0 && <Pagination page={currentContributionPage} pageCount={contributionPageCount} totalItems={filteredContributions.length} pageSize={pageSize} onPageChange={setContributionPage} />}
     </section>
   </>
 }
 
 function Pagination({ page, pageCount, totalItems, pageSize, onPageChange }) {
-  const firstPage = Math.max(1, Math.min(page - 2, pageCount - 4))
-  const pages = Array.from({ length: Math.min(5, pageCount) }, (_, index) => firstPage + index)
+  const firstPage = Math.max(1, Math.min(page - 1, pageCount - 3))
+  const pages = Array.from({ length: Math.min(4, pageCount) }, (_, index) => firstPage + index)
   const firstItem = (page - 1) * pageSize + 1
   const lastItem = Math.min(page * pageSize, totalItems)
   return <nav className="pagination" aria-label="Pagination">
@@ -516,10 +671,19 @@ function Calculator({ calc, setCalc, trip }) {
   </>
 }
 
-function Modal({ modal, members = [], trips = [], onSelectTrip, onClose, onSubmit, onNewTrip }) {
+function Modal({ modal, trip, members = [], totalContributions = [], trips = [], onSelectTrip, onClose, onSubmit, onNewTrip }) {
   const record = modal?.record || EMPTY_RECORD
   const form = useForm({ mode: 'onTouched' })
   const { register, handleSubmit, formState: { errors }, reset, getValues } = form
+  const paymentMemberId = useWatch({ control: form.control, name: 'member' })
+  const paymentAmount = useWatch({ control: form.control, name: 'amount' })
+  const memberCost = trip?.memberCost ?? DEFAULT_MEMBER_COST
+  const paidTotal = totalContributions.find((item) => item.memberId === paymentMemberId)?.amount || 0
+  const originalPayment = modal?.type === 'contribution' && idOf(record.member) === paymentMemberId ? Number(record.amount || 0) : 0
+  const paidBeforePayment = Math.max(paidTotal - originalPayment, 0)
+  const currentDue = Math.max(memberCost - paidBeforePayment, 0)
+  const nextPaymentAmount = Number(paymentAmount)
+  const dueAfterPayment = Math.max(memberCost - paidBeforePayment - (Number.isFinite(nextPaymentAmount) ? nextPaymentAmount : 0), 0)
   useEffect(() => {
     reset({
       name: record.name || '',
@@ -528,6 +692,7 @@ function Modal({ modal, members = [], trips = [], onSelectTrip, onClose, onSubmi
       startDate: record.startDate ? new Date(record.startDate).toISOString().slice(0, 10) : today(),
       endDate: record.endDate ? new Date(record.endDate).toISOString().slice(0, 10) : today(),
       description: record.description || '',
+      memberCost: record.memberCost ?? DEFAULT_MEMBER_COST,
       members: '',
       phone: record.phone || '',
       title: record.title || '',
@@ -547,6 +712,7 @@ function Modal({ modal, members = [], trips = [], onSelectTrip, onClose, onSubmi
     {modal.type === 'trip' && <>
       <Field label="Trip name"><input maxLength="120" placeholder="e.g. Weekend in the hills" aria-invalid={Boolean(errors.name)} {...register('name', { required: 'Trip name is required.', validate: (value) => Boolean(value.trim()) || 'Trip name cannot be blank.', maxLength: { value: 120, message: 'Use 120 characters or fewer.' } })} /><ValidationMessage message={errors.name?.message} /></Field>
       <div className="field-row"><Field label="Destination"><input maxLength="120" placeholder="Destination" aria-invalid={Boolean(errors.destination)} {...register('destination', { required: 'Destination is required.', validate: (value) => Boolean(value.trim()) || 'Destination cannot be blank.', maxLength: { value: 120, message: 'Use 120 characters or fewer.' } })} /><ValidationMessage message={errors.destination?.message} /></Field><Field label="Starting location"><input maxLength="120" placeholder="Optional" aria-invalid={Boolean(errors.startingLocation)} {...register('startingLocation', { maxLength: { value: 120, message: 'Use 120 characters or fewer.' } })} /><ValidationMessage message={errors.startingLocation?.message} /></Field></div>
+      <Field label="Fixed trip cost per member (₹)"><input type="number" min="0.01" step="0.01" aria-invalid={Boolean(errors.memberCost)} {...register('memberCost', { required: 'Fixed cost per member is required.', validate: (value) => Number.isFinite(Number(value)) && Number(value) >= 0.01 || 'Enter a fixed cost greater than zero.' })} /><ValidationMessage message={errors.memberCost?.message} /></Field>
       <div className="field-row"><Field label="Start date"><input type="date" aria-invalid={Boolean(errors.startDate)} {...register('startDate', { required: 'Start date is required.', validate: (value) => !getValues('endDate') || value <= getValues('endDate') || 'Start date must be on or before the end date.' })} /><ValidationMessage message={errors.startDate?.message} /></Field><Field label="End date"><input type="date" aria-invalid={Boolean(errors.endDate)} {...register('endDate', { required: 'End date is required.', validate: (value) => !getValues('startDate') || value >= getValues('startDate') || 'End date cannot be before the start date.' })} /><ValidationMessage message={errors.endDate?.message} /></Field></div>
       <Field label="Description"><textarea rows="2" maxLength="2000" placeholder="What are you planning?" aria-invalid={Boolean(errors.description)} {...register('description', { maxLength: { value: 2000, message: 'Use 2000 characters or fewer.' } })} /><ValidationMessage message={errors.description?.message} /></Field>
       {!isEdit && <Field label="Members (one name per line)"><textarea rows="3" maxLength="5000" placeholder={'Alex\\nSam\\nJordan'} aria-invalid={Boolean(errors.members)} {...register('members', { maxLength: { value: 5000, message: 'Use 5000 characters or fewer.' }, validate: (value) => String(value).split('\n').every((name) => name.trim().length <= 100) || 'Each member name must be 100 characters or fewer.' })} /><ValidationMessage message={errors.members?.message} /></Field>}
@@ -564,7 +730,8 @@ function Modal({ modal, members = [], trips = [], onSelectTrip, onClose, onSubmi
     </>}
     {modal.type === 'contribution' && <>
       <Field label="Member"><select aria-invalid={Boolean(errors.member)} {...register('member', { required: 'Select a member.' })}><option value="" disabled>Select a member</option>{members.map((member) => <option key={member._id} value={member._id}>{member.name}</option>)}</select><ValidationMessage message={errors.member?.message} /></Field>
-      <div className="field-row"><Field label="Amount (₹)"><input type="number" min="0.01" step="0.01" placeholder="0.00" aria-invalid={Boolean(errors.amount)} {...register('amount', { required: 'Amount is required.', validate: (value) => Number.isFinite(Number(value)) && Number(value) >= 0.01 || 'Enter an amount greater than zero.' })} /><ValidationMessage message={errors.amount?.message} /></Field><Field label="Date"><input type="date" aria-invalid={Boolean(errors.date)} {...register('date', { required: 'Date is required.' })} /><ValidationMessage message={errors.date?.message} /></Field></div>
+      <div className="field-row"><Field label="Payment amount (₹)"><input type="number" min="0.01" step="0.01" placeholder="0.00" aria-invalid={Boolean(errors.amount)} {...register('amount', { required: 'Amount is required.', validate: (value) => Number.isFinite(Number(value)) && Number(value) >= 0.01 || 'Enter an amount greater than zero.' })} /><ValidationMessage message={errors.amount?.message} /></Field><Field label="Date"><input type="date" aria-invalid={Boolean(errors.date)} {...register('date', { required: 'Date is required.' })} /><ValidationMessage message={errors.date?.message} /></Field></div>
+      {paymentMemberId && <small className="payment-balance-note">Current due: {money(currentDue)}{paymentAmount ? ` · After this payment: ${money(dueAfterPayment)} remaining` : ''}</small>}
       <Field label="Description"><input maxLength="1000" placeholder="Add a note (optional)" aria-invalid={Boolean(errors.description)} {...register('description', { maxLength: { value: 1000, message: 'Use 1000 characters or fewer.' } })} /><ValidationMessage message={errors.description?.message} /></Field>
     </>}
     <div className="modal-actions"><button type="button" className="button button-outline" onClick={onClose}>Cancel</button><button type="submit" className="button button-dark">{isEdit ? 'Save changes' : modal.type === 'trip' ? 'Create trip' : 'Save record'}</button></div>

@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import Contribution from '../models/Contribution.js'
 import Expense from '../models/Expense.js'
 import Member from '../models/Member.js'
-import Trip from '../models/Trip.js'
+import Trip, { DEFAULT_MEMBER_COST } from '../models/Trip.js'
 import { asyncHandler } from '../utils/asyncHandler.js'
 import { getTripFinancials } from '../utils/finance.js'
 import { hashShareToken } from '../utils/shareTokens.js'
@@ -20,6 +20,16 @@ function validateTripDates(startDate, endDate) {
     error.status = 400
     throw error
   }
+}
+
+function validateMemberCost(value) {
+  const amount = Number(value)
+  if (value === null || value === '' || !Number.isFinite(amount) || amount < 0.01) {
+    const error = new Error('Fixed cost per member must be greater than zero')
+    error.status = 400
+    throw error
+  }
+  return amount
 }
 
 async function tripWithDashboard(trip) {
@@ -50,7 +60,8 @@ export const createTrip = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'Members must be a list' })
   }
   validateTripDates(startDate, endDate)
-  const trip = await Trip.create({ name, destination, startingLocation, startDate, endDate, description })
+  const memberCost = req.body.memberCost === undefined ? DEFAULT_MEMBER_COST : validateMemberCost(req.body.memberCost)
+  const trip = await Trip.create({ name, destination, startingLocation, startDate, endDate, description, memberCost })
   const initialMembers = members
     .map((member) => ({ ...member, name: String(member.name || '').trim(), trip: trip.id }))
     .filter((member) => member.name)
@@ -64,6 +75,7 @@ export const updateTrip = asyncHandler(async (req, res) => {
   const startDate = req.body.startDate ?? trip.startDate
   const endDate = req.body.endDate ?? trip.endDate
   validateTripDates(startDate, endDate)
+  if (req.body.memberCost !== undefined) trip.memberCost = validateMemberCost(req.body.memberCost)
   const fields = ['name', 'destination', 'startingLocation', 'startDate', 'endDate', 'description']
   fields.forEach((field) => {
     if (req.body[field] !== undefined) trip[field] = req.body[field]
