@@ -3,7 +3,7 @@ import { useForm, useWatch } from 'react-hook-form'
 import toast from 'react-hot-toast'
 import './App.css'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
+const API_URL = import.meta.env.VITE_API_URL || 'https://nizam-trip.duckdns.org'
 const CATEGORIES = ['Petrol', 'Food', 'Room / Accommodation', 'Snacks', 'Toll', 'Parking', 'Shopping', 'Activities', 'Other']
 const DEFAULT_MEMBER_COST = 300
 const EMPTY_RECORD = Object.freeze({})
