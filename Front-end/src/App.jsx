@@ -549,15 +549,18 @@ function MembersPage({ trip, members, totalContributions, contributions, isAdmin
   const filterForm = useForm({ defaultValues: defaultFilters, mode: 'onSubmit' })
   const { register: registerFilter, handleSubmit: handleFilterSubmit, formState: { errors: filterErrors }, getValues, reset: resetFilters } = filterForm
   const sortedContributions = useMemo(() => [...contributions].sort((a, b) => new Date(b.date) - new Date(a.date)), [contributions])
-  const filteredContributions = useMemo(() => sortedContributions.filter((item) => {
-    const amount = Number(item.amount)
-    const date = String(item.date).slice(0, 10)
-    return (!paymentFilters.memberId || idOf(item.member) === paymentFilters.memberId)
-      && (!paymentFilters.minAmount || amount >= Number(paymentFilters.minAmount))
-      && (!paymentFilters.maxAmount || amount <= Number(paymentFilters.maxAmount))
-      && (!paymentFilters.fromDate || date >= paymentFilters.fromDate)
-      && (!paymentFilters.toDate || date <= paymentFilters.toDate)
-  }), [paymentFilters, sortedContributions])
+  const filteredContributions = useMemo(() => {
+    if (!isAdmin) return sortedContributions
+    return sortedContributions.filter((item) => {
+      const amount = Number(item.amount)
+      const date = String(item.date).slice(0, 10)
+      return (!paymentFilters.memberId || idOf(item.member) === paymentFilters.memberId)
+        && (!paymentFilters.minAmount || amount >= Number(paymentFilters.minAmount))
+        && (!paymentFilters.maxAmount || amount <= Number(paymentFilters.maxAmount))
+        && (!paymentFilters.fromDate || date >= paymentFilters.fromDate)
+        && (!paymentFilters.toDate || date <= paymentFilters.toDate)
+    })
+  }, [isAdmin, paymentFilters, sortedContributions])
   const memberPageCount = Math.max(1, Math.ceil(members.length / pageSize))
   const contributionPageCount = Math.max(1, Math.ceil(filteredContributions.length / pageSize))
   const currentMemberPage = Math.min(memberPage, memberPageCount)
@@ -587,8 +590,8 @@ function MembersPage({ trip, members, totalContributions, contributions, isAdmin
       {members.length > 0 && <Pagination page={currentMemberPage} pageCount={memberPageCount} totalItems={members.length} pageSize={pageSize} onPageChange={setMemberPage} />}
     </section>
     <section className="panel full-list contribution-history">
-      <div className="panel-heading"><div><span className="eyebrow">PAYMENT HISTORY</span><h2>Contributions</h2></div><strong className="panel-total">Filtered total {money(filteredTotal)}</strong></div>
-      <form className="payment-filters" noValidate onSubmit={handleFilterSubmit(applyPaymentFilters, (invalid) => toast.error(Object.values(invalid)[0]?.message || 'Check the filter values.'))}>
+      <div className="panel-heading"><div><span className="eyebrow">PAYMENT HISTORY</span><h2>Contributions</h2></div><strong className="panel-total">{isAdmin ? 'Filtered total' : 'Total payments'} {money(filteredTotal)}</strong></div>
+      {isAdmin && <form className="payment-filters" noValidate onSubmit={handleFilterSubmit(applyPaymentFilters, (invalid) => toast.error(Object.values(invalid)[0]?.message || 'Check the filter values.'))}>
         <Field label="Member name"><select {...registerFilter('memberId')}><option value="">All members</option>{members.map((member) => <option key={member._id} value={member._id}>{member.name}</option>)}</select></Field>
         <Field label="Minimum amount (₹)"><input type="number" min="0" step="0.01" aria-invalid={Boolean(filterErrors.minAmount)} {...registerFilter('minAmount', { validate: (value) => {
           if (!value) return true
@@ -603,8 +606,8 @@ function MembersPage({ trip, members, totalContributions, contributions, isAdmin
         <Field label="From date"><input type="date" aria-invalid={Boolean(filterErrors.fromDate)} {...registerFilter('fromDate', { validate: (value) => !value || !getValues('toDate') || value <= getValues('toDate') || 'From date must be on or before the end date.', deps: ['toDate'] })} /><ValidationMessage message={filterErrors.fromDate?.message} /></Field>
         <Field label="To date"><input type="date" aria-invalid={Boolean(filterErrors.toDate)} {...registerFilter('toDate', { validate: (value) => !value || !getValues('fromDate') || value >= getValues('fromDate') || 'To date cannot be before the from date.' })} /><ValidationMessage message={filterErrors.toDate?.message} /></Field>
         <div className="payment-filter-actions"><button type="submit" className="button button-light">Filter</button><button type="button" className="button button-outline" onClick={clearPaymentFilters}>Clear</button></div>
-      </form>
-      {filteredContributions.length ? <div className="expense-list">{filteredContributions.slice((currentContributionPage - 1) * pageSize, currentContributionPage * pageSize).map((item) => <div className="expense-row" key={item._id}><span className="expense-symbol sym-contribution">↗</span><span className="expense-description"><strong>{item.member?.name || 'Trip member'}</strong><small>{item.description || 'Contribution'} · {dateLabel(item.date)}</small></span><strong className="expense-amount">{money(item.amount)}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onContribution({ ...item, member: idOf(item.member) })}>Edit</button><button onClick={() => onDeleteContribution(item)}>Delete</button></span>}</div>)}</div> : <Empty title={contributions.length ? 'No matching payments' : 'No payments recorded'} text={contributions.length ? 'Try changing or clearing the filters.' : 'Individual contribution history will show here.'} action={contributions.length > 0 && <button className="button button-light" onClick={clearPaymentFilters}>Clear filters</button>} />}
+      </form>}
+      {filteredContributions.length ? <div className="expense-list">{filteredContributions.slice((currentContributionPage - 1) * pageSize, currentContributionPage * pageSize).map((item) => <div className="expense-row" key={item._id}><span className="expense-symbol sym-contribution">↗</span><span className="expense-description"><strong>{item.member?.name || 'Trip member'}</strong><small>{item.description || 'Contribution'} · {dateLabel(item.date)}</small></span><strong className="expense-amount">{money(item.amount)}</strong>{isAdmin && <span className="row-actions"><button onClick={() => onContribution({ ...item, member: idOf(item.member) })}>Edit</button><button onClick={() => onDeleteContribution(item)}>Delete</button></span>}</div>)}</div> : <Empty title={contributions.length && isAdmin ? 'No matching payments' : 'No payments recorded'} text={contributions.length && isAdmin ? 'Try changing or clearing the filters.' : 'Individual contribution history will show here.'} action={isAdmin && contributions.length > 0 && <button className="button button-light" onClick={clearPaymentFilters}>Clear filters</button>} />}
       {filteredContributions.length > 0 && <Pagination page={currentContributionPage} pageCount={contributionPageCount} totalItems={filteredContributions.length} pageSize={pageSize} onPageChange={setContributionPage} />}
     </section>
   </>
